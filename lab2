@@ -1,0 +1,318 @@
+#include <cstdio>
+#include <cstring>
+#include <cerrno>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <pthread.h>
+#include <sched.h>
+#include <cstdlib> // для rand()
+
+// 1. КОНСТАНТИ ТА ПАРАМЕТРИ ЗГІДНО З ЗАВДАННЯМ
+static const int   N          = 500;       // Діапазон чисел від 1 до 500
+static const int   SEM_TOKENS = 2;       // Обмеження семафора: одночасно працюють не більше 2 потоків
+static const int   SPIN_COUNT = 4000;    // Ітерації для спін-блокування
+static const char* SHM_FILE   = "/tmp/lab2_shared.bin";
+static const size_t SHM_SIZE  = sizeof(int) * (size_t)N * 6 + 64;
+
+// Глобальний м'ютекс захисту консольного виведення для ВСІХ потоків
+static pthread_mutex_t printMtx = PTHREAD_MUTEX_INITIALIZER;
+
+// 2. АНАЛОГ CreateFileMapping / MapViewOfFile (Проекція файлу)
+static int* sharedMem = nullptr;
+static int             sharedIdx = 0;
+static pthread_mutex_t shmMutex  = PTHREAD_MUTEX_INITIALIZER;
+
+static void shmWrite(int v)
+{
+    pthread_mutex_lock(&shmMutex);
+    if (sharedIdx < (int)(SHM_SIZE / sizeof(int))) {
+        sharedMem[sharedIdx++] = v;
+    }
+    pthread_mutex_unlock(&shmMutex);
+}
+
+// 3. АНАЛОГ CreateHeap (Власна купа пам'яті потоку)
+static const size_t THREAD_HEAP_SIZE = 4096;
+static int* allocThreadHeap()
+{
+    void* heap = mmap(nullptr, THREAD_HEAP_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    return (heap == MAP_FAILED) ? nullptr : static_cast<int*>(heap);
+}
+static void freeThreadHeap(int* heap) { if (heap) munmap(heap, THREAD_HEAP_SIZE); }
+
+// 4. АНАЛОГ СТВОРЕННЯ ПОТОКІВ У ПРИЗУПИНЕНОМУ СТАНІ (CREATE_SUSPENDED)
+static pthread_mutex_t startMtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  startCv  = PTHREAD_COND_INITIALIZER;
+static bool            started  = false;
+
+static void awaitStart()
+{
+    pthread_mutex_lock(&startMtx);
+    while (!started) {
+        pthread_cond_wait(&startCv, &startMtx);
+    }
+    pthread_mutex_unlock(&startMtx);
+}
+static void resumeAll()
+{
+    pthread_mutex_lock(&startMtx);
+    started = true;
+    pthread_cond_broadcast(&startCv);
+    pthread_mutex_unlock(&startMtx);
+}
+
+// 5. АНАЛОГ СЕМАФОРА (Обмеження кількості активних потоків до 2)
+struct CountingSem {
+    pthread_mutex_t mtx;
+    pthread_cond_t  cv;
+    int cur, max;
+};
+static CountingSem gSem;
+
+static void csemInit(CountingSem& s, int m)
+{
+    pthread_mutex_init(&s.mtx, nullptr);
+    pthread_cond_init(&s.cv,  nullptr);
+    s.cur = 0; s.max = m;
+}
+static void csemAcquire(CountingSem& s)
+{
+    pthread_mutex_lock(&s.mtx);
+    while (s.cur >= s.max) {
+        pthread_cond_wait(&s.cv, &s.mtx);
+    }
+    ++s.cur;
+    pthread_mutex_unlock(&s.mtx);
+}
+static void csemRelease(CountingSem& s)
+{
+    pthread_mutex_lock(&s.mtx);
+    --s.cur;
+    pthread_cond_signal(&s.cv);
+    pthread_mutex_unlock(&s.mtx);
+}
+
+// 6. АНАЛОГ СИНХРОНІЗАЦІЇ ОБ'ЄКТОМ ПОДІЯ (Пара 2 - Auto-reset)
+static pthread_mutex_t evMtx  = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  evCv   = PTHREAD_COND_INITIALIZER;
+static bool            evFlag = false; // false -> черга +, true -> черга -
+
+// 7. АНАЛОГ КРИТИЧНОЇ СЕКЦІЇ ЗІ СПІН-БЛОКУВАННЯМ (Пара 3)
+static pthread_mutex_t csMutex = PTHREAD_MUTEX_INITIALIZER;
+static void csEnter()
+{
+    for (int i = 0; i < SPIN_COUNT; ++i) {
+        if (pthread_mutex_trylock(&csMutex) == 0) return;
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#else
+        char dummy; __asm__ __volatile__("" : "=r"(dummy));
+#endif
+    }
+    pthread_mutex_lock(&csMutex);
+}
+static void csLeave() { pthread_mutex_unlock(&csMutex); }
+
+// ─────────────────────────────────────────────────────────────
+//   ФУНКЦІЇ ПОТОКІВ
+// ─────────────────────────────────────────────────────────────
+
+// === ПАРА 1: БЕЗ СИНХРОНІЗАЦІЇ (Демонстрація гонки даних) ===
+static void* pair1Pos(void* /*arg*/)
+{
+    awaitStart();
+    int* heap = allocThreadHeap();
+
+    // Захоплюємо ОДИН токен семафора для цього потоку
+    csemAcquire(gSem);
+
+    for (int i = 1; i <= N; ++i) {
+        if (heap) heap[i % 100] = i;
+        shmWrite(i);
+        
+        pthread_mutex_lock(&printMtx);
+        printf("[Пара 1 Без синхр]  %+4d\n", i);
+        pthread_mutex_unlock(&printMtx);
+        
+        // Рандомна мікрозатримка, щоб зламати стабільність ОС і створити реальний хаос
+        usleep(rand() % 20);
+    }
+
+    csemRelease(gSem);
+    freeThreadHeap(heap);
+    return nullptr;
+}
+
+static void* pair1Neg(void* /*arg*/)
+{
+    awaitStart();
+    int* heap = allocThreadHeap();
+    csemAcquire(gSem);
+
+    for (int i = 1; i <= N; ++i) {
+        if (heap) heap[i % 100] = -i;
+        shmWrite(-i);
+        
+        pthread_mutex_lock(&printMtx);
+        printf("[Пара 1 Без синхр]         %+4d\n", -i);
+        pthread_mutex_unlock(&printMtx);
+        
+        usleep(rand() % 20);
+    }
+
+    csemRelease(gSem);
+    freeThreadHeap(heap);
+    return nullptr;
+}
+
+// === ПАРА 2: СИНХРОНІЗАЦІЯ ПОДІЄЮ (Суворе чергування) ===
+static void* pair2Pos(void* /*arg*/)
+{
+    awaitStart();
+    int* heap = allocThreadHeap();
+    csemAcquire(gSem);
+
+    for (int i = 1; i <= N; ++i) {
+        pthread_mutex_lock(&evMtx);
+        while (evFlag) pthread_cond_wait(&evCv, &evMtx);
+
+        if (heap) heap[i % 100] = i;
+        shmWrite(i);
+        
+        pthread_mutex_lock(&printMtx);
+        printf("  -> [Пара 2 Подія]   %+4d\n", i);
+        pthread_mutex_unlock(&printMtx);
+
+        evFlag = true; // Передаємо хід негативному
+        pthread_cond_signal(&evCv);
+        pthread_mutex_unlock(&evMtx);
+        
+        usleep(5);
+    }
+
+    csemRelease(gSem);
+    freeThreadHeap(heap);
+    return nullptr;
+}
+
+static void* pair2Neg(void* /*arg*/)
+{
+    awaitStart();
+    int* heap = allocThreadHeap();
+    csemAcquire(gSem);
+
+    for (int i = 1; i <= N; ++i) {
+        pthread_mutex_lock(&evMtx);
+        while (!evFlag) pthread_cond_wait(&evCv, &evMtx);
+
+        if (heap) heap[i % 100] = -i;
+        shmWrite(-i);
+        
+        pthread_mutex_lock(&printMtx);
+        printf("  -> [Пара 2 Подія]          %+4d\n", -i);
+        pthread_mutex_unlock(&printMtx);
+
+        evFlag = false; // Повертаємо хід позитивному
+        pthread_cond_signal(&evCv);
+        pthread_mutex_unlock(&evMtx);
+        
+        usleep(5);
+    }
+
+    csemRelease(gSem);
+    freeThreadHeap(heap);
+    return nullptr;
+}
+
+// === ПАРА 3: КРИТИЧНА СЕКЦІЯ зі Спін-блокуванням ===
+static void* pair3Pos(void* /*arg*/)
+{
+    awaitStart();
+    int* heap = allocThreadHeap();
+    csemAcquire(gSem);
+
+    for (int i = 1; i <= N; ++i) {
+        csEnter(); // Блокування зі спіном
+        if (heap) heap[i % 100] = i;
+        shmWrite(i);
+        
+        pthread_mutex_lock(&printMtx);
+        printf("    => [Пара 3 КритСекц] %+4d\n", i);
+        pthread_mutex_unlock(&printMtx);
+        csLeave();
+        
+        usleep(10); // Даємо іншому потоку шанс захопити критичну секцію
+    }
+
+    csemRelease(gSem);
+    freeThreadHeap(heap);
+    return nullptr;
+}
+
+static void* pair3Neg(void* /*arg*/)
+{
+    awaitStart();
+    int* heap = allocThreadHeap();
+    csemAcquire(gSem);
+
+    for (int i = 1; i <= N; ++i) {
+        csEnter();
+        if (heap) heap[i % 100] = -i;
+        shmWrite(-i);
+        
+        pthread_mutex_lock(&printMtx);
+        printf("    => [Пара 3 КритСекц]        %+4d\n", -i);
+        pthread_mutex_unlock(&printMtx);
+        csLeave();
+        
+        usleep(10);
+    }
+
+    csemRelease(gSem);
+    freeThreadHeap(heap);
+    return nullptr;
+}
+
+// === ГОЛОВНИЙ ПОТІК ПРОГРАМИ ===
+int main()
+{
+    srand(time(nullptr));
+
+    int fd = open(SHM_FILE, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0 || ftruncate(fd, (off_t)SHM_SIZE) < 0) return errno;
+    sharedMem = static_cast<int*>(mmap(nullptr, SHM_SIZE, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0));
+    if (sharedMem == MAP_FAILED) return errno;
+    memset(sharedMem, 0, SHM_SIZE);
+
+    printf("======================================================\n");
+    printf("     Лабораторна робота №2 — Реалізація POSIX\n");
+    printf("     Обмеження семафора: Одночасно працюють лише %d потоків\n", SEM_TOKENS);
+    printf("======================================================\n\n");
+
+    csemInit(gSem, SEM_TOKENS);
+
+    pthread_t tid[6];
+    pthread_create(&tid[0], nullptr, pair1Pos, nullptr);
+    pthread_create(&tid[1], nullptr, pair1Neg, nullptr);
+    pthread_create(&tid[2], nullptr, pair2Pos, nullptr);
+    pthread_create(&tid[3], nullptr, pair2Neg, nullptr);
+    pthread_create(&tid[4], nullptr, pair3Pos, nullptr);
+    pthread_create(&tid[5], nullptr, pair3Neg, nullptr);
+
+    printf("[Головний] Потоки створені в очікуванні. Запуск через 1 сек...\n");
+    sleep(1);
+    resumeAll(); // Будимо всіх одночасно
+
+    for (int i = 0; i < 6; ++i) {
+        pthread_join(tid[i], nullptr);
+    }
+
+    printf("\n======================================================\n");
+    printf("[Головний] Усі потоки завершили роботу.\n");
+    printf("[Головний] Записано %d значень у проекцію файлу %s.\n", sharedIdx, SHM_FILE);
+    printf("======================================================\n");
+
+    munmap(sharedMem, SHM_SIZE); close(fd);
+    return 0;
+}
